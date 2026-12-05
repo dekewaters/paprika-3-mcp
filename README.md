@@ -35,6 +35,8 @@ Paprika's sync API rate-limits logins and bursts of requests (HTTP 429), and a s
 
 ## Claude Desktop config (Windows, Go build)
 
+> The Go build does not have the 0.5.0 fixes (rate-limit backoff, saved token and cache, sync budget). It isn't maintained; use the Node version.
+
 ```json
 {
   "mcpServers": {
