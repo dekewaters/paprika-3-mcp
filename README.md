@@ -21,6 +21,18 @@ Smart App Control blocks unsigned executables, including the Go build. `node/pap
 }
 ```
 
+### Rate limits and the local cache (0.5.0)
+
+Paprika's sync API rate-limits logins and bursts of requests (HTTP 429), and a search needs every recipe's full record. So the Node server:
+
+- Saves the login token and the recipe cache in `~/.paprika-mcp/` (or `PAPRIKA_MCP_DATA_DIR`). A restart reuses both, so it doesn't log in again or re-download every recipe; only recipes whose hash changed are fetched.
+- Stops contacting Paprika after a 429, for the `Retry-After` time or 15 minutes, and says so. Searches keep answering from the cache in the meantime.
+- Puts a 20-second timeout on every request, login included.
+- Limits a sync to about 90 seconds (callers time out around 140) and 2 requests at a time. If the library isn't fully loaded by then, the search answers with what it has and says so; the next call carries on.
+- Shares one sync and one login between calls that arrive together.
+
+`token.json` holds a live Paprika session token: treat it like the password in your config.
+
 ## Claude Desktop config (Windows, Go build)
 
 ```json
