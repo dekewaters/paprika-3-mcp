@@ -15,11 +15,76 @@
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const readline = require('node:readline');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
-const VERSION = '0.4.0-node';
+const VERSION = '0.5.0-node';
 const API = 'https://paprikaapp.com/api';
 const CACHE_TTL_MS = 2 * 60 * 1000;
 const PROTOCOL_VERSION = '2024-11-05';
+const REQUEST_TIMEOUT_MS = 20000;
+// Remote MCP callers give up after ~140s; stop syncing well before that and
+// answer from what is cached. The next call carries on where this one stopped.
+const SYNC_BUDGET_MS = 90000;
+const SYNC_CONCURRENCY = 2;
+// Used when Paprika sends a 429 without a usable Retry-After header.
+const DEFAULT_BACKOFF_MS = 15 * 60 * 1000;
+
+class RateLimitError extends Error {
+  constructor(until) {
+    const mins = Math.max(1, Math.ceil((until - Date.now()) / 60000));
+    super(`Paprika is rate-limiting this account (HTTP 429). Not contacting it again for about ${mins} min, until ${new Date(until).toISOString()}.`);
+    this.name = 'RateLimitError';
+    this.until = until;
+  }
+}
+
+// Parses Retry-After (seconds or an HTTP date). Returns ms or null.
+function retryAfterMs(res) {
+  const raw = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
+  if (!raw) return null;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs >= 0) return secs * 1000;
+  const at = Date.parse(raw);
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : null;
+}
+
+// Small JSON-file store for the login token and the recipe cache, so a
+// restart doesn't mean a fresh login and a full re-download of every recipe.
+// Directory: PAPRIKA_MCP_DATA_DIR, or ~/.paprika-mcp.
+function fileStore(dir) {
+  const file = (name) => path.join(dir, name);
+  const read = (name) => {
+    try {
+      return JSON.parse(fs.readFileSync(file(name), 'utf8'));
+    } catch {
+      return null;
+    }
+  };
+  const write = (name, value) => {
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${file(name)}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+      fs.renameSync(tmp, file(name));
+    } catch (err) {
+      log(`could not write ${name}:`, err.message);
+    }
+  };
+  const remove = (name) => {
+    try {
+      fs.unlinkSync(file(name));
+    } catch { /* already gone */ }
+  };
+  return {
+    loadToken: () => (read('token.json') || {}).token || null,
+    saveToken: (token) => write('token.json', { token }),
+    clearToken: () => remove('token.json'),
+    loadCache: () => read('recipes.json'),
+    saveCache: (data) => write('recipes.json', data),
+  };
+}
 
 function log(...args) {
   process.stderr.write(`[paprika-mcp] ${args.join(' ')}\n`);
@@ -52,36 +117,64 @@ function recipeHash(recipe) {
 }
 
 class PaprikaClient {
-  constructor({ username, password, fetchImpl = globalThis.fetch }) {
+  constructor({ username, password, fetchImpl = globalThis.fetch, store = null }) {
     this.username = username;
     this.password = password;
     this.fetch = fetchImpl;
-    this.token = null;
+    this.store = store;
+    this.token = store ? store.loadToken() : null;
+    this.blockedUntil = 0;
+    this.loggingIn = null;
   }
 
-  async login() {
+  // Throws without touching the network while a 429 backoff is in force.
+  checkBlocked() {
+    if (Date.now() < this.blockedUntil) throw new RateLimitError(this.blockedUntil);
+  }
+
+  rateLimited(res) {
+    this.blockedUntil = Date.now() + (retryAfterMs(res) ?? DEFAULT_BACKOFF_MS);
+    log('rate-limited by Paprika; backing off until', new Date(this.blockedUntil).toISOString());
+    return new RateLimitError(this.blockedUntil);
+  }
+
+  // One login at a time: concurrent requests share the same attempt.
+  login() {
+    if (!this.loggingIn) this.loggingIn = this.doLogin().finally(() => { this.loggingIn = null; });
+    return this.loggingIn;
+  }
+
+  async doLogin() {
+    this.checkBlocked();
     const body = new URLSearchParams({ email: this.username, password: this.password });
     const res = await this.fetch(`${API}/v1/account/login`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': `paprika-3-mcp/${VERSION}` },
       body: body.toString(),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
+    if (res.status === 429) throw this.rateLimited(res);
     if (!res.ok) throw new Error(`login failed: HTTP ${res.status}`);
     const json = await res.json();
     if (!json || !json.result || !json.result.token) throw new Error('login failed: no token returned');
     this.token = json.result.token;
+    if (this.store) this.store.saveToken(this.token);
+    log('logged in to Paprika');
   }
 
   async request(method, path, init = {}, retried = false) {
+    this.checkBlocked();
     if (!this.token) await this.login();
     const res = await this.fetch(`${API}${path}`, {
       method,
       ...init,
       headers: { ...(init.headers || {}), Authorization: `Bearer ${this.token}`, 'User-Agent': `paprika-3-mcp/${VERSION}` },
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
+    if (res.status === 429) throw this.rateLimited(res);
     if (res.status === 401 && !retried) {
       this.token = null;
+      if (this.store) this.store.clearToken();
       return this.request(method, path, init, true);
     }
     if (!res.ok) throw new Error(`${method} ${path} failed: HTTP ${res.status}`);
@@ -250,12 +343,26 @@ function applyUpdate(recipe, args) {
 }
 
 class RecipeServer {
-  constructor(client) {
+  constructor(client, { store = null, budgetMs = SYNC_BUDGET_MS, concurrency = SYNC_CONCURRENCY } = {}) {
     this.client = client;
+    this.store = store;
+    this.budgetMs = budgetMs;
+    this.concurrency = concurrency;
     this.cache = new Map(); // uid -> { hash, trashed, recipe }
     this.refreshedAt = 0;
+    this.refreshing = null;
+    this.syncStatus = null; // { done, total, reason } while the cache is incomplete
     this.categories = new Map(); // uid -> category object
     this.categoriesAt = 0;
+    const saved = store ? store.loadCache() : null;
+    if (saved && saved.recipes && typeof saved.recipes === 'object') {
+      for (const [uid, entry] of Object.entries(saved.recipes)) this.cache.set(uid, entry);
+      log('loaded', this.cache.size, 'cached recipes from disk');
+    }
+  }
+
+  persistCache() {
+    if (this.store) this.store.saveCache({ savedAt: new Date().toISOString(), recipes: Object.fromEntries(this.cache) });
   }
 
   async refreshCategories(force = false) {
@@ -308,30 +415,82 @@ class RecipeServer {
     return `Created category "${name}".`;
   }
 
-  async refresh(force = false) {
-    if (!force && Date.now() - this.refreshedAt < CACHE_TTL_MS) return;
+  // Concurrent callers share one sync instead of each starting their own.
+  refresh(force = false) {
+    if (!force && Date.now() - this.refreshedAt < CACHE_TTL_MS) return Promise.resolve();
+    if (!this.refreshing) this.refreshing = this.doRefresh().finally(() => { this.refreshing = null; });
+    return this.refreshing;
+  }
+
+  // Fetches only recipes whose hash changed. Stops at the first 429 and when
+  // the time budget runs out, keeping whatever it got; the next call resumes.
+  async doRefresh() {
+    const started = Date.now();
     const list = (await this.client.listRecipes()) || [];
-    const seen = new Set();
-    for (const { uid, hash } of list) {
-      seen.add(uid);
+    const seen = new Set(list.map((r) => r.uid));
+    for (const uid of [...this.cache.keys()]) if (!seen.has(uid)) this.cache.delete(uid);
+    const todo = list.filter(({ uid, hash }) => {
       const cached = this.cache.get(uid);
-      if (cached && cached.hash === hash) continue;
-      try {
-        const r = await this.client.getRecipe(uid);
-        this.cache.set(uid, r.in_trash ? { hash, trashed: true } : { hash, trashed: false, recipe: r });
-      } catch (err) {
-        log('failed to fetch recipe', uid, err.message);
+      return !cached || cached.hash !== hash;
+    });
+    let stop = null;
+    let next = 0;
+    let fetched = 0;
+    const worker = async () => {
+      while (!stop && next < todo.length) {
+        if (Date.now() - started > this.budgetMs) {
+          stop = 'time budget reached';
+          break;
+        }
+        const { uid, hash } = todo[next++];
+        try {
+          const r = await this.client.getRecipe(uid);
+          this.cache.set(uid, r.in_trash ? { hash, trashed: true } : { hash, trashed: false, recipe: r });
+          fetched++;
+        } catch (err) {
+          if (err instanceof RateLimitError) {
+            stop = err.message;
+            break;
+          }
+          log('failed to fetch recipe', uid, err.message);
+        }
       }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, this.concurrency) }, worker));
+    if (fetched || todo.length === 0) this.persistCache();
+    const missing = list.filter(({ uid, hash }) => !this.cache.has(uid) || this.cache.get(uid).hash !== hash).length;
+    if (missing) {
+      this.syncStatus = { done: list.length - missing, total: list.length, reason: stop || 'some recipes failed to load' };
+      log('sync incomplete:', this.syncStatus.done, 'of', this.syncStatus.total, '-', this.syncStatus.reason);
+    } else {
+      this.syncStatus = null;
+      this.refreshedAt = Date.now();
     }
-    for (const uid of this.cache.keys()) if (!seen.has(uid)) this.cache.delete(uid);
-    this.refreshedAt = Date.now();
+  }
+
+  syncNote() {
+    const s = this.syncStatus;
+    return s ? `Note: recipe sync incomplete (${s.done} of ${s.total} loaded; ${s.reason}). Results may be missing recipes; ask again to continue syncing.\n\n` : '';
   }
 
   async search(args) {
-    await this.refresh();
+    // While Paprika is rate-limiting us, answer from the cache if there is one.
+    let offline = '';
+    try {
+      await this.refresh();
+    } catch (err) {
+      if (!(err instanceof RateLimitError) || !this.cache.size) throw err;
+      offline = `Note: answering from cached recipes; could not sync. ${err.message}\n\n`;
+    }
     const limit = Number(args.limit) > 0 ? Math.floor(Number(args.limit)) : 25;
     const live = [...this.cache.values()].filter((c) => !c.trashed).map((c) => c.recipe);
-    await this.refreshCategories();
+    const wantCategory = typeof args.category === 'string' && args.category.trim();
+    try {
+      await this.refreshCategories();
+    } catch (err) {
+      // Category names are decoration unless the caller filters by category.
+      if (wantCategory || !(err instanceof RateLimitError)) throw err;
+    }
     let pool = live;
     if (typeof args.category === 'string' && args.category.trim()) {
       const want = args.category.trim().toLowerCase();
@@ -357,7 +516,7 @@ class RecipeServer {
       if (r.source_url) line += ` | ${r.source_url}`;
       return line;
     });
-    return `${head}.\n\n${lines.join('\n')}`;
+    return `${offline}${this.syncNote()}${head}.\n\n${lines.join('\n')}`;
   }
 
   async get(args) {
@@ -463,7 +622,8 @@ function main() {
     log('PAPRIKA_USERNAME and PAPRIKA_PASSWORD environment variables are required');
     process.exit(1);
   }
-  const server = new RecipeServer(new PaprikaClient({ username, password }));
+  const store = fileStore(process.env.PAPRIKA_MCP_DATA_DIR || path.join(os.homedir(), '.paprika-mcp'));
+  const server = new RecipeServer(new PaprikaClient({ username, password, store }), { store });
   const rl = readline.createInterface({ input: process.stdin });
   rl.on('line', async (line) => {
     if (!line.trim()) return;
@@ -483,4 +643,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { PaprikaClient, RecipeServer, applyUpdate, matches, recipeHash, TOOLS };
+module.exports = { PaprikaClient, RecipeServer, RateLimitError, fileStore, applyUpdate, matches, recipeHash, TOOLS };

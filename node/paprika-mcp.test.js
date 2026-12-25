@@ -196,3 +196,167 @@ test('search by category and list counts', async () => {
   out = (await call(server, 'list_paprika_categories', {})).result.content[0].text;
   assert.match(out, /Soups \(1 recipes\)/);
 });
+
+// ---- 0.5.0: rate limits, saved token, persistent cache, sync budget ----
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { RateLimitError, fileStore } = require('./paprika-mcp.js');
+
+function memStore(init = {}) {
+  const s = { token: init.token || null, cache: init.cache || null, tokenSaves: 0, cacheSaves: 0 };
+  return Object.assign(s, {
+    loadToken: () => s.token,
+    saveToken: (t) => { s.token = t; s.tokenSaves++; },
+    clearToken: () => { s.token = null; },
+    loadCache: () => s.cache,
+    saveCache: (c) => { s.cache = JSON.parse(JSON.stringify(c)); s.cacheSaves++; },
+  });
+}
+
+// Wraps fakeApi so chosen URLs answer 429 (optionally with Retry-After).
+function with429(fetchImpl, match, retryAfter) {
+  let hits = 0;
+  const f = async (url, init) => {
+    if (match(url)) {
+      hits++;
+      return { ok: false, status: 429, headers: new Map(retryAfter ? [['retry-after', retryAfter]] : []), json: async () => null };
+    }
+    return fetchImpl(url, init);
+  };
+  f.hits = () => hits;
+  return f;
+}
+
+test('login 429 blocks all further network calls until the backoff ends', async () => {
+  const api = fakeApi(fixture());
+  const f = with429(api.fetchImpl, (u) => u.endsWith('/v1/account/login'), '600');
+  const client = new PaprikaClient({ username: 'a', password: 'b', fetchImpl: f });
+  const server = new RecipeServer(client);
+  const first = await call(server, 'search_paprika_recipes', { query: 'dal' });
+  assert.ok(first.result.isError);
+  assert.match(first.result.content[0].text, /HTTP 429/);
+  assert.ok(client.blockedUntil - Date.now() > 590000 && client.blockedUntil - Date.now() <= 600000);
+  const before = api.calls.length + f.hits();
+  const second = await call(server, 'search_paprika_recipes', { query: 'dal' });
+  assert.ok(second.result.isError);
+  assert.strictEqual(api.calls.length + f.hits(), before, 'no request while blocked');
+  await assert.rejects(client.getRecipe('DAL'), RateLimitError);
+});
+
+test('429 without Retry-After uses the default backoff', async () => {
+  const api = fakeApi(fixture());
+  const f = with429(api.fetchImpl, (u) => u.endsWith('/v2/sync/recipes/'));
+  const client = new PaprikaClient({ username: 'a', password: 'b', fetchImpl: f });
+  await assert.rejects(client.listRecipes(), RateLimitError);
+  assert.ok(client.blockedUntil - Date.now() > 14 * 60 * 1000);
+});
+
+test('a 429 mid-sync stops the sync, keeps what loaded, and says so', async () => {
+  const recipes = fixture();
+  const api = fakeApi(recipes);
+  const f = with429(api.fetchImpl, (u) => u.includes('/v2/sync/recipe/SOUP/'));
+  const store = memStore();
+  const server = new RecipeServer(new PaprikaClient({ username: 'a', password: 'b', fetchImpl: f }), { store, concurrency: 1 });
+  const out = (await call(server, 'search_paprika_recipes', {})).result.content[0].text;
+  assert.match(out, /sync incomplete/);
+  assert.match(out, /HTTP 429/);
+  assert.match(out, /Masoor dal/);
+  assert.strictEqual(f.hits(), 1, 'stopped at the first 429 instead of hammering');
+  assert.ok(store.cache.recipes.DAL, 'partial progress saved to disk');
+});
+
+test('saved token skips login; 401 clears it and logs in once', async () => {
+  const api = fakeApi(fixture());
+  const store = memStore({ token: 'OLD' });
+  let first = true;
+  const f = async (url, init) => {
+    if (!url.endsWith('/v1/account/login') && init.headers.Authorization === 'Bearer OLD' && first) {
+      first = false;
+      return { ok: false, status: 401, json: async () => null };
+    }
+    return api.fetchImpl(url, init);
+  };
+  const client = new PaprikaClient({ username: 'a', password: 'b', fetchImpl: f, store });
+  assert.strictEqual(client.token, 'OLD');
+  await client.getRecipe('DAL');
+  assert.strictEqual(api.calls.filter((c) => c.url.endsWith('/v1/account/login')).length, 1);
+  assert.strictEqual(store.token, 'T');
+  await client.getRecipe('SOUP');
+  assert.strictEqual(api.calls.filter((c) => c.url.endsWith('/v1/account/login')).length, 1, 'no second login');
+});
+
+test('login has a timeout signal', async () => {
+  const api = fakeApi(fixture());
+  const client = new PaprikaClient({ username: 'a', password: 'b', fetchImpl: api.fetchImpl });
+  await client.login();
+  const login = api.calls.find((c) => c.url.endsWith('/v1/account/login'));
+  assert.ok(login.init.signal, 'login request must carry an abort signal');
+});
+
+test('restart reuses the disk cache: only changed recipes are fetched', async () => {
+  const recipes = fixture();
+  const store = memStore();
+  const api1 = fakeApi(recipes);
+  await call(new RecipeServer(new PaprikaClient({ username: 'a', password: 'b', fetchImpl: api1.fetchImpl, store }), { store }), 'search_paprika_recipes', {});
+  recipes.SOUP = { ...recipes.SOUP, name: 'Spicy coconut soup v2', hash: 'h2b' };
+  const api2 = fakeApi(recipes);
+  const server2 = new RecipeServer(new PaprikaClient({ username: 'a', password: 'b', fetchImpl: api2.fetchImpl, store }), { store });
+  const out = (await call(server2, 'search_paprika_recipes', {})).result.content[0].text;
+  const fetched = api2.calls.filter((c) => /\/v2\/sync\/recipe\/[^/]+\/$/.test(c.url)).map((c) => c.url);
+  assert.deepStrictEqual(fetched.map((u) => u.match(/recipe\/([^/]+)\//)[1]), ['SOUP']);
+  assert.strictEqual(api2.calls.filter((c) => c.url.endsWith('/v1/account/login')).length, 0, 'saved token reused');
+  assert.match(out, /coconut soup v2/);
+});
+
+test('time budget stops a long first sync and the next call resumes', async () => {
+  const recipes = fixture();
+  for (let i = 0; i < 6; i++) recipes[`R${i}`] = { uid: `R${i}`, name: `Recipe ${i}`, hash: `hr${i}`, in_trash: false };
+  const api = fakeApi(recipes);
+  const slow = async (url, init) => {
+    if (/\/v2\/sync\/recipe\/[^/]+\/$/.test(url)) await new Promise((r) => setTimeout(r, 15));
+    return api.fetchImpl(url, init);
+  };
+  const server = new RecipeServer(new PaprikaClient({ username: 'a', password: 'b', fetchImpl: slow }), { budgetMs: 25, concurrency: 1 });
+  let out = (await call(server, 'search_paprika_recipes', {})).result.content[0].text;
+  assert.match(out, /sync incomplete/);
+  assert.match(out, /time budget/);
+  for (let i = 0; i < 10 && /sync incomplete/.test(out); i++) out = (await call(server, 'search_paprika_recipes', {})).result.content[0].text;
+  assert.doesNotMatch(out, /sync incomplete/);
+  assert.match(out, /8 of 8 recipes match/);
+  const perRecipe = api.calls.filter((c) => /\/v2\/sync\/recipe\/[^/]+\/$/.test(c.url)).length;
+  assert.strictEqual(perRecipe, 9, 'each recipe fetched once overall');
+});
+
+test('concurrent searches share one sync', async () => {
+  const { api, server } = setup();
+  await Promise.all([1, 2, 3].map(() => call(server, 'search_paprika_recipes', {})));
+  assert.strictEqual(api.calls.filter((c) => c.url.endsWith('/v2/sync/recipes/')).length, 1);
+  assert.strictEqual(api.calls.filter((c) => c.url.endsWith('/v1/account/login')).length, 1);
+});
+
+test('fileStore round-trips token and cache', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paprika-mcp-'));
+  const s = fileStore(path.join(dir, 'nested'));
+  assert.strictEqual(s.loadToken(), null);
+  s.saveToken('abc');
+  assert.strictEqual(s.loadToken(), 'abc');
+  s.clearToken();
+  assert.strictEqual(s.loadToken(), null);
+  s.saveCache({ recipes: { A: { hash: 'x', trashed: true } } });
+  assert.deepStrictEqual(s.loadCache().recipes.A, { hash: 'x', trashed: true });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('while rate-limited, search answers from the cache instead of failing', async () => {
+  const store = memStore();
+  const api = fakeApi(fixture());
+  await call(new RecipeServer(new PaprikaClient({ username: 'a', password: 'b', fetchImpl: api.fetchImpl, store }), { store }), 'search_paprika_recipes', {});
+  const f = with429(api.fetchImpl, () => true, '300');
+  const server = new RecipeServer(new PaprikaClient({ username: 'a', password: 'b', fetchImpl: f, store }), { store });
+  const out = await call(server, 'search_paprika_recipes', { query: 'dal' });
+  assert.ok(!out.result.isError);
+  assert.match(out.result.content[0].text, /answering from cached recipes/);
+  assert.match(out.result.content[0].text, /Masoor dal \| uid: DAL \| rating: 4/);
+  assert.strictEqual(f.hits(), 1, 'one attempt, then blocked');
+});
